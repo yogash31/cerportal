@@ -1,0 +1,15 @@
+{
+  "projects": {
+    "default": "aiproj-a0c1d"
+  },
+  "targets": {
+    "aiproj-a0c1d": {
+      "hosting": {
+        "certportal": [
+          "certportal"
+        ]
+      }
+    }
+  },
+  "etags": {}
+}
