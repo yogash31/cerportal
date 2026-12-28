@@ -1,5 +1,5 @@
 
-const API_URL = "http://localhost:5000";
+const API_URL = "https://cerportal.onrender.com/";
 
 export async function api(path, options = {}) {
   const token = sessionStorage.getItem("token");
