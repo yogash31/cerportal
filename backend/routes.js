@@ -1,7 +1,7 @@
-
 import { Router } from "express";
 import multer from "multer";
 import jwt from "jsonwebtoken";
+
 import {
   randomInt,
   timingSafeEqual,
@@ -139,13 +139,14 @@ function checkPhoto(file) {
   return png ? "image/png" : "image/jpeg";
 }
 
-// Generate PDF and upload PDF + QR to Supabase
+// Generate PDF and upload PDF + QR to Supabase.
 async function buildPDF(certificate, student, project, photo) {
   const qr = await makeQR(certificate.qrVerificationURL);
 
-  const photoBuffer =
-    photo ||
-    await download(`photos/${student.studentId}`);
+  const photoPath =
+    student.photoURL || `photos/${student.studentId}`;
+
+  const photoBuffer = photo || await download(photoPath);
 
   const pdf = await makePDF(
     { student, project, certificate },
@@ -168,6 +169,27 @@ async function buildPDF(certificate, student, project, photo) {
 
     version: Date.now(),
   };
+}
+
+// Missing photo should not break the entire student list.
+async function getPhotoURL(photoPath, studentId) {
+  const path =
+    photoPath || (studentId ? `photos/${studentId}` : null);
+
+  if (!path || !String(path).startsWith("photos/")) {
+    return path || null;
+  }
+
+  try {
+    return await signedUrl(path);
+  } catch (error) {
+    console.warn(
+      `Student photo unavailable (${path}):`,
+      error.message
+    );
+
+    return null;
+  }
 }
 
 // PUBLIC ROUTES
@@ -213,6 +235,7 @@ router.get("/stats", async (req, res) => {
     students: await count(
       db.collection("students").where("deleted", "==", false)
     ),
+
     certificates: await count(
       db.collection("certificates")
     ),
@@ -240,6 +263,10 @@ router.get("/verify/:certificateId", async (req, res) => {
     get("projects", c.projectId),
   ]);
 
+  if (!s || !p) {
+    throw fail(404, "Student or project record not found");
+  }
+
   const {
     email,
     createdAt,
@@ -257,10 +284,13 @@ router.get("/verify/:certificateId", async (req, res) => {
 
   res.json({
     status,
+
     student: deleted
       ? { studentId: s.studentId, name: s.name }
       : student,
+
     project: p,
+
     certificate: {
       certificateId,
       certificateTitle,
@@ -271,7 +301,7 @@ router.get("/verify/:certificateId", async (req, res) => {
   });
 });
 
-// Public PDF verification/download
+// Public PDF verification/download.
 router.get("/verify/:certificateId/pdf", async (req, res) => {
   const c = await must(
     "certificates",
@@ -289,6 +319,7 @@ router.get("/verify/:certificateId/pdf", async (req, res) => {
   res.set({
     "Content-Type": "application/pdf",
     "Cache-Control": "no-store",
+
     "Content-Disposition": `${
       req.query.download ? "attachment" : "inline"
     }; filename="${c.certificateId}.pdf"`,
@@ -296,6 +327,7 @@ router.get("/verify/:certificateId/pdf", async (req, res) => {
 });
 
 // ADMIN AUTHENTICATION
+
 router.use((req, res, next) => {
   try {
     jwt.verify(
@@ -315,6 +347,7 @@ router.use((req, res, next) => {
 });
 
 // DASHBOARD
+
 router.get("/dashboard", async (req, res) => {
   const [students, projects, certs] = await Promise.all([
     all("students"),
@@ -328,15 +361,26 @@ router.get("/dashboard", async (req, res) => {
     students: active.length,
     projects: projects.length,
     certificates: certs.length,
-    valid: certs.filter((c) => c.status === "VALID").length,
-    revoked: certs.filter((c) => c.status === "REVOKED").length,
+
+    valid: certs.filter(
+      (c) => c.status === "VALID"
+    ).length,
+
+    revoked: certs.filter(
+      (c) => c.status === "REVOKED"
+    ).length,
+
     recent: active
-      .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+      .sort(
+        (a, b) =>
+          (b.createdAt || "").localeCompare(a.createdAt || "")
+      )
       .slice(0, 5),
   });
 });
 
 // STUDENTS
+
 router.get("/students", async (req, res) => {
   const [students, projects] = await Promise.all([
     all("students"),
@@ -349,9 +393,10 @@ router.get("/students", async (req, res) => {
       .map(async (s) => ({
         ...s,
 
-        photoURL: s.photoURL?.startsWith("photos/")
-          ? await signedUrl(s.photoURL)
-          : s.photoURL,
+        photoURL: await getPhotoURL(
+          s.photoURL,
+          s.studentId
+        ),
 
         projectIds: projects
           .filter((p) => p.studentId === s.studentId)
@@ -363,6 +408,7 @@ router.get("/students", async (req, res) => {
 });
 
 // CREATE STUDENT + PROJECT + CERTIFICATE
+
 router.post("/students", photoUpload, async (req, res) => {
   const body = req.body;
 
@@ -396,7 +442,9 @@ router.post("/students", photoUpload, async (req, res) => {
     throw fail(400, "Photo is required");
   }
 
-  const type = !existing ? checkPhoto(req.file) : null;
+  const type = req.file
+    ? checkPhoto(req.file)
+    : null;
 
   if (!process.env.PUBLIC_APP_URL) {
     throw fail(500, "PUBLIC_APP_URL is not set");
@@ -409,6 +457,7 @@ router.post("/students", photoUpload, async (req, res) => {
       ((await t.get(counter)).data()?.last || 0) + 1;
 
     t.set(counter, { last: next });
+
     return next;
   });
 
@@ -430,17 +479,38 @@ router.post("/students", photoUpload, async (req, res) => {
   const certificateId =
     `CERT-${year}-${number}-${suffix}`;
 
-  const student = existing || {
-    studentId,
-    ...info,
-    photoURL: await upload(
-      `photos/${studentId}`,
-      req.file.buffer,
-      type
-    ),
-    createdAt: now(),
-    deleted: false,
-  };
+  let student;
+
+  const photoBuffer = req.file?.buffer;
+
+  if (existing) {
+    student = {
+      ...existing,
+      deleted: false,
+    };
+
+    if (req.file) {
+      student.photoURL = await upload(
+        `photos/${studentId}`,
+        req.file.buffer,
+        type
+      );
+    }
+  } else {
+    student = {
+      studentId,
+      ...info,
+
+      photoURL: await upload(
+        `photos/${studentId}`,
+        req.file.buffer,
+        type
+      ),
+
+      createdAt: now(),
+      deleted: false,
+    };
+  }
 
   const project = {
     projectId,
@@ -453,6 +523,7 @@ router.post("/students", photoUpload, async (req, res) => {
     studentId,
     projectId,
     ...certInfo,
+
     status: "VALID",
     revokedAt: null,
     emailStatus: "Not sent",
@@ -463,17 +534,23 @@ router.post("/students", photoUpload, async (req, res) => {
 
   Object.assign(
     certificate,
+
     await buildPDF(
       certificate,
       student,
       project,
-      existing ? undefined : req.file.buffer
+      photoBuffer
     )
   );
 
   const batch = db.batch();
 
-  if (!existing) {
+  if (existing) {
+    batch.set(
+      db.collection("students").doc(studentId),
+      student
+    );
+  } else {
     batch.create(
       db.collection("students").doc(studentId),
       student
@@ -500,27 +577,45 @@ router.post("/students", photoUpload, async (req, res) => {
   });
 });
 
+// GET INDIVIDUAL STUDENT
+
 router.get("/students/:id", async (req, res) => {
-  const student = await must("students", req.params.id);
+  const student = await must(
+    "students",
+    req.params.id
+  );
 
   const [projects, certificates] = await Promise.all([
-    where("projects", "studentId", student.studentId),
-    where("certificates", "studentId", student.studentId),
+    where(
+      "projects",
+      "studentId",
+      student.studentId
+    ),
+
+    where(
+      "certificates",
+      "studentId",
+      student.studentId
+    ),
   ]);
 
   res.json({
     student: {
       ...student,
-      photoURL: student.photoURL?.startsWith("photos/")
-        ? await signedUrl(student.photoURL)
-        : student.photoURL,
+
+      photoURL: await getPhotoURL(
+        student.photoURL,
+        student.studentId
+      ),
     },
+
     projects,
     certificates,
   });
 });
 
 // UPDATE STUDENT
+
 router.put("/students/:id", photoUpload, async (req, res) => {
   const student = {
     ...await must("students", req.params.id),
@@ -533,7 +628,10 @@ router.put("/students/:id", photoUpload, async (req, res) => {
   };
 
   if (project.studentId !== student.studentId) {
-    throw fail(400, "Project belongs to another student");
+    throw fail(
+      400,
+      "Project belongs to another student"
+    );
   }
 
   if (req.file) {
@@ -561,21 +659,36 @@ router.put("/students/:id", photoUpload, async (req, res) => {
   ) {
     if (c.status !== "VALID") continue;
 
-    const p = c.projectId === project.projectId
-      ? project
-      : await get("projects", c.projectId);
+    const p =
+      c.projectId === project.projectId
+        ? project
+        : await get("projects", c.projectId);
+
+    if (!p) continue;
+
+    const generated = await buildPDF(
+      c,
+      student,
+      p
+    );
 
     await db.collection("certificates")
       .doc(c.certificateId)
-      .update(await buildPDF(c, student, p));
+      .update(generated);
   }
 
-  res.json({ studentId: student.studentId });
+  res.json({
+    studentId: student.studentId,
+  });
 });
 
 // SOFT DELETE
+
 router.delete("/students/:id", async (req, res) => {
-  const s = await must("students", req.params.id);
+  const s = await must(
+    "students",
+    req.params.id
+  );
 
   const batch = db.batch();
 
@@ -607,23 +720,41 @@ router.delete("/students/:id", async (req, res) => {
   res.json({ ok: true });
 });
 
+// PROJECTS
+
 router.get("/projects/:id", async (req, res) =>
-  res.json(await must("projects", req.params.id))
+  res.json(
+    await must("projects", req.params.id)
+  )
 );
 
+// CERTIFICATES
+
 router.get("/certificates/:id", async (req, res) =>
-  res.json(await must("certificates", req.params.id))
+  res.json(
+    await must("certificates", req.params.id)
+  )
 );
 
 // SEND CERTIFICATE EMAIL
+
 router.post("/certificates/:id/send", async (req, res) => {
-  const c = await must("certificates", req.params.id);
+  const c = await must(
+    "certificates",
+    req.params.id
+  );
 
   if (c.status !== "VALID") {
-    throw fail(400, "Revoked certificates cannot be sent");
+    throw fail(
+      400,
+      "Revoked certificates cannot be sent"
+    );
   }
 
-  const s = await must("students", c.studentId);
+  const s = await must(
+    "students",
+    c.studentId
+  );
 
   const record = async (deliveryStatus) => {
     await db.collection("email_logs").add({
@@ -636,7 +767,9 @@ router.post("/certificates/:id/send", async (req, res) => {
 
     await db.collection("certificates")
       .doc(c.certificateId)
-      .update({ emailStatus: deliveryStatus });
+      .update({
+        emailStatus: deliveryStatus,
+      });
   };
 
   try {
@@ -652,7 +785,10 @@ router.post("/certificates/:id/send", async (req, res) => {
         storageError.message
       );
 
-      const project = await must("projects", c.projectId);
+      const project = await must(
+        "projects",
+        c.projectId
+      );
 
       const generated = await buildPDF(
         c,
@@ -669,16 +805,36 @@ router.post("/certificates/:id/send", async (req, res) => {
       );
     }
 
-    const qr = await makeQR(c.qrVerificationURL);
+    const qr = await makeQR(
+      c.qrVerificationURL
+    );
 
-    await sendCertificate(s, c, pdf, qr);
+    await sendCertificate(
+      s,
+      c,
+      pdf,
+      qr
+    );
 
   } catch (err) {
-    console.error("Certificate email error:", err);
+    console.error(
+      "Certificate email error:",
+      err
+    );
 
-    await record("Failed");
+    try {
+      await record("Failed");
+    } catch (logError) {
+      console.error(
+        "Could not record failed email status:",
+        logError
+      );
+    }
 
-    throw fail(502, `Email failed: ${err.message}`);
+    throw fail(
+      502,
+      `Email failed: ${err.message}`
+    );
   }
 
   await record("Sent");
@@ -687,8 +843,12 @@ router.post("/certificates/:id/send", async (req, res) => {
 });
 
 // REVOKE CERTIFICATE
+
 router.post("/certificates/:id/revoke", async (req, res) => {
-  const c = await must("certificates", req.params.id);
+  const c = await must(
+    "certificates",
+    req.params.id
+  );
 
   if (c.status === "VALID") {
     await db.collection("certificates")

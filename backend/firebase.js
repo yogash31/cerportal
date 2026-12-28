@@ -1,4 +1,3 @@
-
 import { initializeApp, cert } from "firebase-admin/app";
 import { getFirestore } from "firebase-admin/firestore";
 import { createClient } from "@supabase/supabase-js";
@@ -24,7 +23,11 @@ const app = initializeApp({
 const db = getFirestore(app);
 
 const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+const supabaseKey =
+  process.env.SUPABASE_SERVICE_ROLE_KEY ||
+  process.env.SUPABASE_SECRET_KEY;
+
 const bucket = process.env.SUPABASE_BUCKET || "certportal-files";
 
 if (!supabaseUrl || !supabaseKey) {
