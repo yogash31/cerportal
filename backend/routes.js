@@ -1,10 +1,7 @@
 
 import { Router } from "express";
 import multer from "multer";
-import {
-  randomInt,
-  createHash,
-} from "node:crypto";
+import { randomInt } from "node:crypto";
 
 import {
   db,
@@ -18,17 +15,19 @@ import { sendCertificate } from "./email.js";
 
 const router = Router();
 
+// PHOTO UPLOAD CONFIGURATION
+
 const photoUpload = multer({
   storage: multer.memoryStorage(),
   limits: { fileSize: 2 * 1024 * 1024 },
 }).single("photo");
 
+// COMMON HELPERS
+
 const fail = (status, message) =>
   Object.assign(new Error(message), { status });
 
 const now = () => new Date().toISOString();
-
-// DATABASE HELPERS
 
 const get = async (col, id) => {
   if (!/^[\w-]+$/.test(id)) return undefined;
@@ -75,7 +74,7 @@ const isDate = (d) =>
   /^\d{4}-\d{2}-\d{2}$/.test(d) &&
   !isNaN(Date.parse(d));
 
-// VALIDATION
+// STUDENT VALIDATION
 
 function readStudent(body) {
   const s = pick(body, [
@@ -93,6 +92,8 @@ function readStudent(body) {
 
   return s;
 }
+
+// PROJECT VALIDATION
 
 function readProject(body) {
   const p = pick(body, [
@@ -129,6 +130,8 @@ function readProject(body) {
   return p;
 }
 
+// PHOTO VALIDATION
+
 function checkPhoto(file) {
   if (!file?.buffer) {
     throw fail(400, "Photo is required");
@@ -149,7 +152,7 @@ function checkPhoto(file) {
   return png ? "image/png" : "image/jpeg";
 }
 
-// SUPABASE PHOTO URL
+// SUPABASE SIGNED PHOTO URL
 
 async function getPhotoURL(photoPath, studentId) {
   const path =
@@ -160,7 +163,7 @@ async function getPhotoURL(photoPath, studentId) {
   }
 
   try {
-    return await signedUrl(path);
+    return await signedUrl(path, 3600);
   } catch (error) {
     console.warn(
       `Student photo unavailable (${path}):`,
@@ -171,7 +174,7 @@ async function getPhotoURL(photoPath, studentId) {
   }
 }
 
-// PDF AND QR GENERATION
+// GENERATE PDF AND QR CODE
 
 async function buildPDF(certificate, student, project, photo) {
   const qr = await makeQR(certificate.qrVerificationURL);
@@ -206,8 +209,8 @@ async function buildPDF(certificate, student, project, photo) {
   };
 }
 
-// ADMIN LOGIN ENDPOINT
-// Retained for compatibility, but no JWT is required by other routes.
+// ADMIN LOGIN COMPATIBILITY
+// Other routes do not require JWT authentication.
 
 router.post("/admin/login", (req, res) => {
   const {
@@ -219,12 +222,9 @@ router.post("/admin/login", (req, res) => {
     throw fail(500, "Admin login is not configured");
   }
 
-  const hash = (v) =>
-    createHash("sha256").update(String(v)).digest();
-
   if (
     req.body?.email !== ADMIN_EMAIL ||
-    !hash(req.body?.password).equals(hash(ADMIN_PASSWORD))
+    req.body?.password !== ADMIN_PASSWORD
   ) {
     throw fail(401, "Wrong email or password");
   }
@@ -245,13 +245,15 @@ router.get("/stats", async (req, res) => {
     students: await count(
       db.collection("students").where("deleted", "==", false)
     ),
+
     certificates: await count(
       db.collection("certificates")
     ),
   });
 });
 
-// PUBLIC CERTIFICATE VERIFICATION
+// PUBLIC QR CERTIFICATE VERIFICATION
+// Includes signed photo URL for private Supabase bucket.
 
 router.get("/verify/:certificateId", async (req, res) => {
   const id = req.params.certificateId;
@@ -286,6 +288,11 @@ router.get("/verify/:certificateId", async (req, res) => {
     ...student
   } = s;
 
+  // Generate signed URL for private student photo.
+  const photoURL = deleted
+    ? null
+    : await getPhotoURL(s.photoURL, s.studentId);
+
   const {
     certificateId,
     certificateTitle,
@@ -298,8 +305,15 @@ router.get("/verify/:certificateId", async (req, res) => {
     status,
 
     student: deleted
-      ? { studentId: s.studentId, name: s.name }
-      : student,
+      ? {
+          studentId: s.studentId,
+          name: s.name,
+          photoURL: null,
+        }
+      : {
+          ...student,
+          photoURL,
+        },
 
     project: p,
 
@@ -313,7 +327,7 @@ router.get("/verify/:certificateId", async (req, res) => {
   });
 });
 
-// PUBLIC PDF DOWNLOAD
+// PUBLIC PDF VERIFICATION AND DOWNLOAD
 
 router.get("/verify/:certificateId/pdf", async (req, res) => {
   const c = await must(
@@ -332,6 +346,7 @@ router.get("/verify/:certificateId/pdf", async (req, res) => {
   res.set({
     "Content-Type": "application/pdf",
     "Cache-Control": "no-store",
+
     "Content-Disposition": `${
       req.query.download ? "attachment" : "inline"
     }; filename="${c.certificateId}.pdf"`,

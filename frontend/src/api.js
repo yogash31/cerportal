@@ -1,33 +1,40 @@
 
-const API_URL = "https://cerportal.onrender.com/";
+const API_URL = "https://cerportal.onrender.com";
 
 export async function api(path, options = {}) {
-  const token = sessionStorage.getItem("token");
   const isFormData = options.body instanceof FormData;
 
   const headers = {
-    ...(isFormData ? {} : { "Content-Type": "application/json" }),
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+    ...(isFormData
+      ? {}
+      : { "Content-Type": "application/json" }),
     ...options.headers,
   };
 
-  const response = await fetch(
-    `${API_URL.replace(/\/+$/, "")}/${path.replace(/^\/+/, "")}`,
-    {
-      ...options,
-      headers,
-      body: options.body
-        ? isFormData
-          ? options.body
-          : JSON.stringify(options.body)
-        : undefined,
-    }
-  );
+  const endpoint = `${API_URL}/${path.replace(/^\/+/, "")}`;
 
-  const data = await response.json();
+  const response = await fetch(endpoint, {
+    ...options,
+    headers,
+    body: options.body
+      ? isFormData
+        ? options.body
+        : JSON.stringify(options.body)
+      : undefined,
+  });
+
+  const contentType = response.headers.get("content-type") || "";
+
+  const data = contentType.includes("application/json")
+    ? await response.json()
+    : await response.text();
 
   if (!response.ok) {
-    throw new Error(data.error || `HTTP ${response.status}`);
+    throw new Error(
+      typeof data === "object"
+        ? data.error || `HTTP ${response.status}`
+        : data || `HTTP ${response.status}`
+    );
   }
 
   return data;
