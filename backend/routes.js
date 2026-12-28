@@ -1,10 +1,8 @@
+
 import { Router } from "express";
 import multer from "multer";
-import jwt from "jsonwebtoken";
-
 import {
   randomInt,
-  timingSafeEqual,
   createHash,
 } from "node:crypto";
 
@@ -30,10 +28,15 @@ const fail = (status, message) =>
 
 const now = () => new Date().toISOString();
 
-const get = async (col, id) =>
-  /^[\w-]+$/.test(id)
-    ? (await db.collection(col).doc(id).get()).data()
-    : undefined;
+// DATABASE HELPERS
+
+const get = async (col, id) => {
+  if (!/^[\w-]+$/.test(id)) return undefined;
+
+  const doc = await db.collection(col).doc(id).get();
+
+  return doc.exists ? doc.data() : undefined;
+};
 
 const must = async (col, id) => {
   const data = await get(col, id);
@@ -69,7 +72,10 @@ const need = (data, keys) =>
   });
 
 const isDate = (d) =>
-  /^\d{4}-\d{2}-\d{2}$/.test(d) && !isNaN(Date.parse(d));
+  /^\d{4}-\d{2}-\d{2}$/.test(d) &&
+  !isNaN(Date.parse(d));
+
+// VALIDATION
 
 function readStudent(body) {
   const s = pick(body, [
@@ -124,6 +130,10 @@ function readProject(body) {
 }
 
 function checkPhoto(file) {
+  if (!file?.buffer) {
+    throw fail(400, "Photo is required");
+  }
+
   const b = file.buffer;
 
   const png =
@@ -139,39 +149,8 @@ function checkPhoto(file) {
   return png ? "image/png" : "image/jpeg";
 }
 
-// Generate PDF and upload PDF + QR to Supabase.
-async function buildPDF(certificate, student, project, photo) {
-  const qr = await makeQR(certificate.qrVerificationURL);
+// SUPABASE PHOTO URL
 
-  const photoPath =
-    student.photoURL || `photos/${student.studentId}`;
-
-  const photoBuffer = photo || await download(photoPath);
-
-  const pdf = await makePDF(
-    { student, project, certificate },
-    photoBuffer,
-    qr
-  );
-
-  return {
-    qrCodeURL: await upload(
-      `qr/${certificate.certificateId}.png`,
-      qr,
-      "image/png"
-    ),
-
-    pdfURL: await upload(
-      `certificates/${certificate.certificateId}.pdf`,
-      pdf,
-      "application/pdf"
-    ),
-
-    version: Date.now(),
-  };
-}
-
-// Missing photo should not break the entire student list.
 async function getPhotoURL(photoPath, studentId) {
   const path =
     photoPath || (studentId ? `photos/${studentId}` : null);
@@ -192,16 +171,51 @@ async function getPhotoURL(photoPath, studentId) {
   }
 }
 
-// PUBLIC ROUTES
+// PDF AND QR GENERATION
+
+async function buildPDF(certificate, student, project, photo) {
+  const qr = await makeQR(certificate.qrVerificationURL);
+
+  const photoPath =
+    student.photoURL || `photos/${student.studentId}`;
+
+  const photoBuffer = photo || await download(photoPath);
+
+  const pdf = await makePDF(
+    { student, project, certificate },
+    photoBuffer,
+    qr
+  );
+
+  const qrCodeURL = await upload(
+    `qr/${certificate.certificateId}.png`,
+    qr,
+    "image/png"
+  );
+
+  const pdfURL = await upload(
+    `certificates/${certificate.certificateId}.pdf`,
+    pdf,
+    "application/pdf"
+  );
+
+  return {
+    qrCodeURL,
+    pdfURL,
+    version: Date.now(),
+  };
+}
+
+// ADMIN LOGIN ENDPOINT
+// Retained for compatibility, but no JWT is required by other routes.
 
 router.post("/admin/login", (req, res) => {
   const {
     ADMIN_EMAIL,
     ADMIN_PASSWORD,
-    JWT_SECRET,
   } = process.env;
 
-  if (!ADMIN_EMAIL || !ADMIN_PASSWORD || !JWT_SECRET) {
+  if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     throw fail(500, "Admin login is not configured");
   }
 
@@ -210,22 +224,18 @@ router.post("/admin/login", (req, res) => {
 
   if (
     req.body?.email !== ADMIN_EMAIL ||
-    !timingSafeEqual(
-      hash(req.body?.password),
-      hash(ADMIN_PASSWORD)
-    )
+    !hash(req.body?.password).equals(hash(ADMIN_PASSWORD))
   ) {
     throw fail(401, "Wrong email or password");
   }
 
   res.json({
-    token: jwt.sign(
-      { role: "admin" },
-      JWT_SECRET,
-      { expiresIn: "8h" }
-    ),
+    success: true,
+    message: "Login successful",
   });
 });
+
+// STATISTICS
 
 router.get("/stats", async (req, res) => {
   const count = async (q) =>
@@ -235,15 +245,17 @@ router.get("/stats", async (req, res) => {
     students: await count(
       db.collection("students").where("deleted", "==", false)
     ),
-
     certificates: await count(
       db.collection("certificates")
     ),
   });
 });
 
+// PUBLIC CERTIFICATE VERIFICATION
+
 router.get("/verify/:certificateId", async (req, res) => {
   const id = req.params.certificateId;
+
   const c = await get("certificates", id);
 
   res.set("Cache-Control", "no-store");
@@ -301,7 +313,8 @@ router.get("/verify/:certificateId", async (req, res) => {
   });
 });
 
-// Public PDF verification/download.
+// PUBLIC PDF DOWNLOAD
+
 router.get("/verify/:certificateId/pdf", async (req, res) => {
   const c = await must(
     "certificates",
@@ -319,31 +332,10 @@ router.get("/verify/:certificateId/pdf", async (req, res) => {
   res.set({
     "Content-Type": "application/pdf",
     "Cache-Control": "no-store",
-
     "Content-Disposition": `${
       req.query.download ? "attachment" : "inline"
     }; filename="${c.certificateId}.pdf"`,
   }).send(pdf);
-});
-
-// ADMIN AUTHENTICATION
-
-router.use((req, res, next) => {
-  try {
-    jwt.verify(
-      (req.headers.authorization || "").replace(
-        "Bearer ",
-        ""
-      ),
-      process.env.JWT_SECRET
-    );
-
-    next();
-  } catch {
-    res.status(401).json({
-      error: "Please log in again",
-    });
-  }
 });
 
 // DASHBOARD
@@ -379,7 +371,7 @@ router.get("/dashboard", async (req, res) => {
   });
 });
 
-// STUDENTS
+// GET ALL STUDENTS
 
 router.get("/students", async (req, res) => {
   const [students, projects] = await Promise.all([
@@ -479,9 +471,9 @@ router.post("/students", photoUpload, async (req, res) => {
   const certificateId =
     `CERT-${year}-${number}-${suffix}`;
 
-  let student;
-
   const photoBuffer = req.file?.buffer;
+
+  let student;
 
   if (existing) {
     student = {
@@ -534,7 +526,6 @@ router.post("/students", photoUpload, async (req, res) => {
 
   Object.assign(
     certificate,
-
     await buildPDF(
       certificate,
       student,
@@ -577,7 +568,7 @@ router.post("/students", photoUpload, async (req, res) => {
   });
 });
 
-// GET INDIVIDUAL STUDENT
+// GET SINGLE STUDENT
 
 router.get("/students/:id", async (req, res) => {
   const student = await must(
@@ -586,17 +577,8 @@ router.get("/students/:id", async (req, res) => {
   );
 
   const [projects, certificates] = await Promise.all([
-    where(
-      "projects",
-      "studentId",
-      student.studentId
-    ),
-
-    where(
-      "certificates",
-      "studentId",
-      student.studentId
-    ),
+    where("projects", "studentId", student.studentId),
+    where("certificates", "studentId", student.studentId),
   ]);
 
   res.json({
@@ -628,10 +610,7 @@ router.put("/students/:id", photoUpload, async (req, res) => {
   };
 
   if (project.studentId !== student.studentId) {
-    throw fail(
-      400,
-      "Project belongs to another student"
-    );
+    throw fail(400, "Project belongs to another student");
   }
 
   if (req.file) {
@@ -682,7 +661,7 @@ router.put("/students/:id", photoUpload, async (req, res) => {
   });
 });
 
-// SOFT DELETE
+// DELETE STUDENT (SOFT DELETE)
 
 router.delete("/students/:id", async (req, res) => {
   const s = await must(
@@ -720,21 +699,21 @@ router.delete("/students/:id", async (req, res) => {
   res.json({ ok: true });
 });
 
-// PROJECTS
+// GET PROJECT
 
-router.get("/projects/:id", async (req, res) =>
+router.get("/projects/:id", async (req, res) => {
   res.json(
     await must("projects", req.params.id)
-  )
-);
+  );
+});
 
-// CERTIFICATES
+// GET CERTIFICATE
 
-router.get("/certificates/:id", async (req, res) =>
+router.get("/certificates/:id", async (req, res) => {
   res.json(
     await must("certificates", req.params.id)
-  )
-);
+  );
+});
 
 // SEND CERTIFICATE EMAIL
 
